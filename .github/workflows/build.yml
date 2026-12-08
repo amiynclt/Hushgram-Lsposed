@@ -1,4 +1,4 @@
-name: Generate, Build, and Release HushGram LSPosed
+name: Build HushGram LSPosed
 
 on:
   push:
@@ -24,11 +24,12 @@ jobs:
 
       - name: Generate project source
         run: |
-          mkdir -p app/src/main/java/com/hushgram/lsposed/{prefs,ui}
+          mkdir -p app/src/main/java/com/hushgram/lsposed/prefs
+          mkdir -p app/src/main/java/com/hushgram/lsposed/ui
           mkdir -p app/src/main/res/values
-          mkdir -p app/src/main/META-INF/xposed
+          mkdir -p app/src/main/resources/META-INF/xposed
 
-          # ---------- root build files ----------
+          # ---------------- root build files ----------------
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
               repositories { google(); mavenCentral(); gradlePluginPortal() }
@@ -56,7 +57,7 @@ jobs:
           android.nonTransitiveRClass=true
           EOF
 
-          # ---------- app/build.gradle.kts ----------
+          # ---------------- app/build.gradle.kts ----------------
           cat > app/build.gradle.kts <<'EOF'
           plugins {
               id("com.android.application")
@@ -71,7 +72,7 @@ jobs:
                   minSdk = 29
                   targetSdk = 34
                   versionCode = 1
-                  versionName = "0.2.0-phase1-fixed"
+                  versionName = "0.2.1-phase1-fixed"
               }
               buildFeatures { compose = true; buildConfig = true }
               compileOptions {
@@ -93,7 +94,7 @@ jobs:
           }
           EOF
 
-          # ---------- AndroidManifest.xml ----------
+          # ---------------- AndroidManifest.xml ----------------
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android"
@@ -112,7 +113,7 @@ jobs:
                   </activity>
                   <provider
                       android:name=".prefs.ConfigProvider"
-                      android:authorities="${applicationId}.config"
+                      android:authorities="com.hushgram.lsposed.config"
                       android:exported="true"
                       android:grantUriPermissions="true" />
                   <meta-data android:name="xposedmodule" android:value="true" />
@@ -139,14 +140,15 @@ jobs:
           </resources>
           EOF
 
-          cat > app/src/main/META-INF/xposed/java_init.list <<'EOF'
+          # ---------------- libxposed metadata (must live in resources/) ----------------
+          cat > app/src/main/resources/META-INF/xposed/java_init.list <<'EOF'
           com.hushgram.lsposed.HushGramModule
           EOF
 
-          cat > app/src/main/META-INF/xposed/module.prop <<'EOF'
+          cat > app/src/main/resources/META-INF/xposed/module.prop <<'EOF'
           id=com.hushgram.lsposed
           name=HushGram LSPosed
-          version=0.2.0-phase1-fixed
+          version=0.2.1-phase1-fixed
           versionCode=2
           author=HushGram LSPosed port
           description=Runtime privacy and UI tweaks for Instagram. Phase 1 fixed foundation.
@@ -154,12 +156,13 @@ jobs:
           scope=com.instagram.android
           EOF
 
-          # ---------- Kotlin sources ----------
+          # ---------------- Kotlin: module entry ----------------
           cat > app/src/main/java/com/hushgram/lsposed/HushGramModule.kt <<'EOF'
           package com.hushgram.lsposed
 
           import android.app.Application
           import android.content.Context
+          import android.util.Log
           import io.github.libxposed.api.XposedModule
           import io.github.libxposed.api.XposedModuleInterface
 
@@ -171,32 +174,35 @@ jobs:
 
               override fun onPackageLoaded(param: XposedModuleInterface.PackageLoadedParam) {
                   if (param.packageName != TARGET_PACKAGE) return
-                  log("$TAG: loaded in ${param.packageName}")
-                  val applicationClass = param.classLoader.loadClass("android.app.Application")
-                  hookAllMethods(applicationClass, "attach", object : XposedInterface.Hooker {
-                      override fun intercept(chain: XposedInterface.Chain) {
-                          val app = chain.thisObject as Application
-                          chain.proceed()
-                          val paused = ConfigBridge.isPaused(app)
-                          if (paused) {
-                              log("$TAG: hooks paused by user")
-                              ConfigBridge.reportStatus(app, loaded = true, hookCount = 0, paused = true)
-                              return
-                          }
-                          installFeatureHooks(app, param)
-                          ConfigBridge.reportStatus(app, loaded = true, hookCount = 0, paused = false)
+                  log(Log.INFO, TAG, "loaded in ${param.packageName}")
+
+                  val attachMethod = Application::class.java
+                      .getDeclaredMethod("attach", Context::class.java)
+
+                  hook(attachMethod).intercept { chain ->
+                      val app = chain.thisObject as Application
+                      chain.proceed()
+
+                      val paused = ConfigBridge.isPaused(app)
+                      if (paused) {
+                          log(Log.INFO, TAG, "hooks paused by user")
+                          ConfigBridge.reportStatus(app, loaded = true, hookCount = 0, paused = true)
+                          return@intercept null
                       }
-                  })
+
+                      installFeatureHooks(app, param)
+                      ConfigBridge.reportStatus(app, loaded = true, hookCount = 0, paused = false)
+                      null
+                  }
               }
 
               private fun installFeatureHooks(context: Context, param: XposedModuleInterface.PackageLoadedParam) {
-                  log("$TAG: feature hook installer ready (no feature hooks in Phase 1)")
+                  log(Log.INFO, TAG, "feature hook installer ready (no feature hooks in Phase 1)")
               }
-
-              private fun log(message: String) { super.log(message) }
           }
           EOF
 
+          # ---------------- Kotlin: cross-process bridge ----------------
           cat > app/src/main/java/com/hushgram/lsposed/prefs/ConfigBridge.kt <<'EOF'
           package com.hushgram.lsposed.prefs
 
@@ -205,17 +211,15 @@ jobs:
           import android.os.Bundle
 
           object ConfigBridge {
-              private const val AUTHORITY_SUFFIX = ".config"
+              private const val AUTHORITY = "com.hushgram.lsposed.config"
               private const val KEY_PAUSED = "pause_all_hooks"
 
-              private fun authority(context: Context): Uri =
-                  Uri.parse("content://${context.packageName}$AUTHORITY_SUFFIX")
+              private fun uri(): Uri = Uri.parse("content://$AUTHORITY")
 
               fun isPaused(context: Context): Boolean {
                   val extras = Bundle().apply { putString("key", KEY_PAUSED) }
-                  val result = context.contentResolver.call(
-                      authority(context), "getBoolean", null, extras
-                  ) ?: return false
+                  val result = context.contentResolver.call(uri(), "getBoolean", null, extras)
+                      ?: return false
                   return result.getBoolean("value", false)
               }
 
@@ -224,7 +228,7 @@ jobs:
                       putString("key", KEY_PAUSED)
                       putBoolean("value", paused)
                   }
-                  context.contentResolver.call(authority(context), "setBoolean", null, extras)
+                  context.contentResolver.call(uri(), "setBoolean", null, extras)
               }
 
               fun reportStatus(context: Context, loaded: Boolean, hookCount: Int, paused: Boolean) {
@@ -233,17 +237,16 @@ jobs:
                       putInt("hookCount", hookCount)
                       putBoolean("paused", paused)
                   }
-                  context.contentResolver.call(authority(context), "reportStatus", null, extras)
+                  context.contentResolver.call(uri(), "reportStatus", null, extras)
               }
 
               fun getStatus(context: Context): Bundle? {
-                  return context.contentResolver.call(
-                      authority(context), "getStatus", null, null
-                  )
+                  return context.contentResolver.call(uri(), "getStatus", null, null)
               }
           }
           EOF
 
+          # ---------------- Kotlin: ContentProvider ----------------
           cat > app/src/main/java/com/hushgram/lsposed/prefs/ConfigProvider.kt <<'EOF'
           package com.hushgram.lsposed.prefs
 
@@ -302,6 +305,7 @@ jobs:
           }
           EOF
 
+          # ---------------- Kotlin: settings UI ----------------
           cat > app/src/main/java/com/hushgram/lsposed/ui/SettingsActivity.kt <<'EOF'
           package com.hushgram.lsposed.ui
 
@@ -352,25 +356,33 @@ jobs:
               Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(
                   listOf(Color(0xFF0F0F1A), Color(0xFF1A1A2E), Color(0xFF16213E))
               ))) {
-                  Column(modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                      .padding(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                  Column(
+                      modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState())
+                          .padding(20.dp),
+                      verticalArrangement = Arrangement.spacedBy(16.dp)
+                  ) {
                       Text("HushGram LSPosed", fontSize = 28.sp, color = Color.White)
                       Text("Phase 1 fixed foundation • ${BuildConfig.VERSION_NAME}",
                           fontSize = 13.sp, color = Color(0xFFB0B0C0))
+
                       LiquidGlassCard {
-                          Row(modifier = Modifier.fillMaxWidth(),
+                          Row(
+                              modifier = Modifier.fillMaxWidth(),
                               horizontalArrangement = Arrangement.SpaceBetween,
-                              verticalAlignment = Alignment.CenterVertically) {
+                              verticalAlignment = Alignment.CenterVertically
+                          ) {
                               Column(modifier = Modifier.weight(1f)) {
                                   Text("Pause all hooks", color = Color.White)
                                   Text("Stops every HushGram hook without uninstalling the module.",
                                       fontSize = 12.sp, color = Color(0xFFB0B0C0))
                               }
                               Switch(checked = paused, onCheckedChange = {
-                                  paused = it; ConfigBridge.setPaused(context, it)
+                                  paused = it
+                                  ConfigBridge.setPaused(context, it)
                               })
                           }
                       }
+
                       LiquidGlassCard {
                           Column {
                               Text("Diagnostics", color = Color.White)
@@ -386,6 +398,7 @@ jobs:
                                   color = Color(0xFFB0B0C0))
                           }
                       }
+
                       Text("Enable the module in LSPosed, select com.instagram.android, then restart Instagram.",
                           fontSize = 12.sp, color = Color(0xFF808090))
                   }
@@ -394,9 +407,11 @@ jobs:
 
           @Composable
           fun LiquidGlassCard(content: @Composable () -> Unit) {
-              Card(shape = RoundedCornerShape(20.dp),
+              Card(
+                  shape = RoundedCornerShape(20.dp),
                   colors = CardDefaults.cardColors(containerColor = Color(0x22FFFFFF)),
-                  modifier = Modifier.fillMaxWidth()) {
+                  modifier = Modifier.fillMaxWidth()
+              ) {
                   Box(modifier = Modifier.padding(16.dp)) { content() }
               }
           }
